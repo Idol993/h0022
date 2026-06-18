@@ -97,23 +97,24 @@ func (h *Handler) marshalValue(v interface{}, t domain.FlagType) string {
 	return ""
 }
 
-func (h *Handler) createAuditLogTx(tx *gorm.DB, c *gin.Context, flagID, flagKey, action string, before, after interface{}) error {
+func (h *Handler) createAuditLogTx(tx *gorm.DB, c *gin.Context, flagID, flagKey, action string, actionDetail string, before, after interface{}) error {
 	beforeJSON, _ := json.Marshal(before)
 	afterJSON, _ := json.Marshal(after)
 
-	log := &domain.AuditLog{
-		ID:        uuid.NewString(),
-		FlagID:    flagID,
-		FlagKey:   flagKey,
-		Action:    action,
-		Operator:  h.GetOperator(c),
-		Before:    string(beforeJSON),
-		After:     string(afterJSON),
-		IPAddress: c.ClientIP(),
-		UserAgent: c.GetHeader("User-Agent"),
-		CreatedAt: time.Now(),
+	auditLog := &domain.AuditLog{
+		ID:           uuid.NewString(),
+		FlagID:       flagID,
+		FlagKey:      flagKey,
+		Action:       action,
+		ActionDetail: actionDetail,
+		Operator:     h.GetOperator(c),
+		Before:       string(beforeJSON),
+		After:        string(afterJSON),
+		IPAddress:    c.ClientIP(),
+		UserAgent:    c.GetHeader("User-Agent"),
+		CreatedAt:    time.Now(),
 	}
-	return tx.Create(log).Error
+	return tx.Create(auditLog).Error
 }
 
 func (h *Handler) saveFlagVersionTx(tx *gorm.DB, flag *domain.Flag, operator string) error {
@@ -313,7 +314,9 @@ func (h *Handler) CreateFlag(c *gin.Context) {
 		return
 	}
 
-	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "create", nil, flag); err != nil {
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "create",
+		fmt.Sprintf(`{"type":"create","version":%d,"enabled":%t}`, flag.Version, flag.Enabled),
+		nil, flag); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
 		return
@@ -430,7 +433,9 @@ func (h *Handler) UpdateFlag(c *gin.Context) {
 
 	var before map[string]interface{}
 	json.Unmarshal(beforeSnapshot, &before)
-	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "update", before, flag); err != nil {
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "update",
+		fmt.Sprintf(`{"type":"update","version":%d,"enabled":%t,"key":"%s"}`, flag.Version, flag.Enabled, flag.Key),
+		before, flag); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
 		return
@@ -476,7 +481,9 @@ func (h *Handler) DeleteFlag(c *gin.Context) {
 
 	var before map[string]interface{}
 	json.Unmarshal(beforeSnapshot, &before)
-	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "delete", before, nil); err != nil {
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "delete",
+		fmt.Sprintf(`{"type":"delete","version":%d,"enabled":%t,"key":"%s"}`, flag.Version, flag.Enabled, flag.Key),
+		before, nil); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
 		return
@@ -569,7 +576,9 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 	json.Unmarshal(beforeSnapshot, &before)
 
 	rollbackAction := fmt.Sprintf("rollback:v%d->v%d=v%d", fromVersion, targetVersion, newVersion)
-	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, rollbackAction, before, flag); err != nil {
+	rollbackDetail := fmt.Sprintf(`{"type":"rollback","from_version":%d,"target_version":%d,"new_version":%d,"key":"%s","enabled_after":%t}`,
+		fromVersion, targetVersion, newVersion, flag.Key, flag.Enabled)
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, rollbackAction, rollbackDetail, before, flag); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
 		return
@@ -694,6 +703,18 @@ func (h *Handler) GetFlagStatus(c *gin.Context) {
 		return
 	}
 
+	if sinceStr := strings.TrimSpace(c.Query("since")); sinceStr != "" {
+		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
+			result, err := h.cache.GetFlagStatusSince(key, t)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, result)
+			return
+		}
+	}
+
 	status, err := h.cache.GetFlagStatus(key)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -743,7 +764,9 @@ func (h *Handler) ActivateScheduledFlags(now time.Time) ([]domain.Flag, error) {
 
 		var before map[string]interface{}
 		json.Unmarshal(beforeSnapshot, &before)
-		if err := h.createAuditLogTxNoCtx(tx, f.ID, f.Key, "scheduled_activate", before, f, "system_scheduler"); err != nil {
+		if err := h.createAuditLogTxNoCtx(tx, f.ID, f.Key, "scheduled_activate",
+			fmt.Sprintf(`{"type":"scheduled_activate","version":%d,"key":"%s","enabled_after":%t}`, f.Version, f.Key, f.Enabled),
+			before, f, "system_scheduler"); err != nil {
 			tx.Rollback()
 			return nil, fmt.Errorf("save audit for %s: %w", f.Key, err)
 		}
@@ -763,20 +786,21 @@ func (h *Handler) ActivateScheduledFlags(now time.Time) ([]domain.Flag, error) {
 	return activated, nil
 }
 
-func (h *Handler) createAuditLogTxNoCtx(tx *gorm.DB, flagID, flagKey, action string, before, after interface{}, operator string) error {
+func (h *Handler) createAuditLogTxNoCtx(tx *gorm.DB, flagID, flagKey, action string, actionDetail string, before, after interface{}, operator string) error {
 	beforeJSON, _ := json.Marshal(before)
 	afterJSON, _ := json.Marshal(after)
-	log := &domain.AuditLog{
-		ID:        uuid.NewString(),
-		FlagID:    flagID,
-		FlagKey:   flagKey,
-		Action:    action,
-		Operator:  operator,
-		Before:    string(beforeJSON),
-		After:     string(afterJSON),
-		IPAddress: "system",
-		UserAgent: "scheduler",
-		CreatedAt: time.Now(),
+	auditLog := &domain.AuditLog{
+		ID:           uuid.NewString(),
+		FlagID:       flagID,
+		FlagKey:      flagKey,
+		Action:       action,
+		ActionDetail: actionDetail,
+		Operator:     operator,
+		Before:       string(beforeJSON),
+		After:        string(afterJSON),
+		IPAddress:    "system",
+		UserAgent:    "scheduler",
+		CreatedAt:    time.Now(),
 	}
-	return tx.Create(log).Error
+	return tx.Create(auditLog).Error
 }

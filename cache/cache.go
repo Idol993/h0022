@@ -480,18 +480,37 @@ func (c *CacheLayer) InvalidateFlag(key string) {
 }
 
 type FlagStatus struct {
-	Key           string    `json:"key"`
-	FlagID        string    `json:"flag_id,omitempty"`
-	Exists        bool      `json:"exists"`
-	Version       int       `json:"version,omitempty"`
-	Enabled       bool      `json:"enabled,omitempty"`
-	LastChangeID  uint64    `json:"last_change_id"`
-	LastChangeAt  time.Time `json:"last_change_at"`
+	Key            string     `json:"key"`
+	FlagID         string     `json:"flag_id,omitempty"`
+	Exists         bool       `json:"exists"`
+	Version        int        `json:"version,omitempty"`
+	Enabled        bool       `json:"enabled,omitempty"`
+	LastChangeID   uint64     `json:"last_change_id"`
+	LastChangeAt   time.Time  `json:"last_change_at"`
 	LastChangeType ChangeType `json:"last_change_type,omitempty"`
-	TotalChanges24h int64   `json:"total_changes_24h"`
-	InCache       bool      `json:"in_cache"`
-	GlobalETag    string    `json:"global_etag"`
-	GlobalTotal   int       `json:"global_total_flags"`
+	TotalChanges24h int64     `json:"total_changes_24h"`
+	AddCount24h    int64      `json:"add_count_24h"`
+	UpdateCount24h int64      `json:"update_count_24h"`
+	DeleteCount24h int64      `json:"delete_count_24h"`
+	InCache        bool       `json:"in_cache"`
+	GlobalETag     string     `json:"global_etag"`
+	GlobalTotal    int        `json:"global_total_flags"`
+	LastBatchETag  string     `json:"last_batch_etag,omitempty"`
+	LastBatchTime  time.Time  `json:"last_batch_time,omitempty"`
+	LastBatchAddCount    int  `json:"last_batch_add_count"`
+	LastBatchUpdateCount int  `json:"last_batch_update_count"`
+	LastBatchDeleteCount int  `json:"last_batch_delete_count"`
+}
+
+type FlagStatusSince struct {
+	Since       time.Time  `json:"since"`
+	FlagKey     string     `json:"flag_key"`
+	HasChanges  bool       `json:"has_changes"`
+	AddCount    int        `json:"add_count"`
+	UpdateCount int        `json:"update_count"`
+	DeleteCount int        `json:"delete_count"`
+	Changes     []ChangeEntry `json:"changes,omitempty"`
+	GlobalETag  string     `json:"global_etag"`
 }
 
 func (c *CacheLayer) GetFlagStatus(key string) (*FlagStatus, error) {
@@ -538,22 +557,51 @@ func (c *CacheLayer) GetFlagStatus(key string) (*FlagStatus, error) {
 	var lastChangeID uint64
 	var lastChangeType ChangeType
 	var lastChangeAt time.Time
-	var count24h int64
+	var count24h, addCount, updateCount, deleteCount int64
 	since := time.Now().Add(-24 * time.Hour)
+
+	var lastBatchETag string
+	var lastBatchTime time.Time
+	var lastBatchAdd, lastBatchUpdate, lastBatchDelete int
+	inBatch := false
+	batchAdd, batchUpdate, batchDelete := 0, 0, 0
 
 	for i := len(hist) - 1; i >= 0; i-- {
 		e := hist[i]
-		if e.FlagKey == key {
-			if lastChangeID == 0 {
-				lastChangeID = e.ID
-				lastChangeType = e.Type
-				lastChangeAt = e.Time
+		if e.FlagKey != key {
+			continue
+		}
+		if lastChangeID == 0 {
+			lastChangeID = e.ID
+			lastChangeType = e.Type
+			lastChangeAt = e.Time
+		}
+		if e.Time.After(since) {
+			count24h++
+			switch e.Type {
+			case ChangeAdd:
+				addCount++
+			case ChangeUpdate:
+				updateCount++
+			case ChangeDelete:
+				deleteCount++
 			}
-			if e.Time.After(since) {
-				count24h++
-			} else {
-				break
-			}
+		} else {
+			break
+		}
+
+		if !inBatch {
+			inBatch = true
+			lastBatchETag = makeETag(e.ID, total)
+			lastBatchTime = e.Time
+		}
+		switch e.Type {
+		case ChangeAdd:
+			batchAdd++
+		case ChangeUpdate:
+			batchUpdate++
+		case ChangeDelete:
+			batchDelete++
 		}
 	}
 
@@ -565,12 +613,53 @@ func (c *CacheLayer) GetFlagStatus(key string) (*FlagStatus, error) {
 		}
 	}
 	status.TotalChanges24h = count24h
+	status.AddCount24h = addCount
+	status.UpdateCount24h = updateCount
+	status.DeleteCount24h = deleteCount
+
+	if inBatch {
+		status.LastBatchETag = lastBatchETag
+		status.LastBatchTime = lastBatchTime
+		status.LastBatchAddCount = batchAdd
+		status.LastBatchUpdateCount = batchUpdate
+		status.LastBatchDeleteCount = batchDelete
+	}
 
 	if !status.Exists && lastChangeID > 0 {
 		status.InCache = false
 	}
 
 	return status, nil
+}
+
+func (c *CacheLayer) GetFlagStatusSince(key string, since time.Time) (*FlagStatusSince, error) {
+	result := &FlagStatusSince{
+		Since:      since,
+		FlagKey:    key,
+		GlobalETag: c.GetETag(),
+	}
+
+	c.changeMu.RLock()
+	hist := c.changeHistory
+	c.changeMu.RUnlock()
+
+	for _, e := range hist {
+		if e.FlagKey != key || !e.Time.After(since) {
+			continue
+		}
+		result.HasChanges = true
+		result.Changes = append(result.Changes, e)
+		switch e.Type {
+		case ChangeAdd:
+			result.AddCount++
+		case ChangeUpdate:
+			result.UpdateCount++
+		case ChangeDelete:
+			result.DeleteCount++
+		}
+	}
+
+	return result, nil
 }
 
 func (c *CacheLayer) findChangeIDByTime(t time.Time) uint64 {
@@ -598,6 +687,7 @@ func (c *CacheLayer) findChangeIDByTime(t time.Time) uint64 {
 func (c *CacheLayer) ComputeDelta(clientETag string, since time.Time) (*SyncDelta, error) {
 	baseID := uint64(0)
 	hasBase := false
+	hasSince := !since.IsZero()
 
 	if clientETag != "" {
 		if id, _, ok := parseETag(clientETag); ok {
@@ -606,17 +696,16 @@ func (c *CacheLayer) ComputeDelta(clientETag string, since time.Time) (*SyncDelt
 		}
 	}
 
-	if !hasBase && !since.IsZero() {
+	if !hasBase && hasSince {
 		baseID = c.findChangeIDByTime(since)
 		hasBase = baseID > 0
 	}
 
-	allFlags, err := c.GetAllFlags()
-	if err != nil {
-		return nil, err
-	}
-
-	if !hasBase {
+	if !hasBase && !hasSince {
+		allFlags, err := c.GetAllFlags()
+		if err != nil {
+			return nil, err
+		}
 		return &SyncDelta{
 			IsFull: true,
 			Flags:  allFlags,
@@ -675,10 +764,60 @@ func (c *CacheLayer) ComputeDelta(clientETag string, since time.Time) (*SyncDelt
 		}, nil
 	}
 
+	if hasSince {
+		return c.computeDeltaFromDB(since)
+	}
+
+	allFlags, err := c.GetAllFlags()
+	if err != nil {
+		return nil, err
+	}
 	return &SyncDelta{
 		IsFull: true,
 		Flags:  allFlags,
 		ETag:   c.GetETag(),
+	}, nil
+}
+
+func (c *CacheLayer) computeDeltaFromDB(since time.Time) (*SyncDelta, error) {
+	var modifiedFlags []domain.Flag
+	if err := c.db.Unscoped().Where("updated_at > ?", since).Find(&modifiedFlags).Error; err != nil {
+		return nil, err
+	}
+
+	added := make([]domain.Flag, 0)
+	updated := make([]domain.Flag, 0)
+	deleted := make([]string, 0)
+
+	currentFlags, _ := c.GetAllFlags()
+	currentKeySet := make(map[string]struct{})
+	for _, f := range currentFlags {
+		currentKeySet[f.Key] = struct{}{}
+	}
+
+	for _, f := range modifiedFlags {
+		if f.DeletedAt.Valid {
+			deleted = append(deleted, f.Key)
+		} else if _, exists := currentKeySet[f.Key]; exists {
+			updated = append(updated, f)
+		} else {
+			added = append(added, f)
+		}
+	}
+
+	if len(added)+len(updated)+len(deleted) == 0 {
+		return &SyncDelta{
+			IsFull: false,
+			ETag:   c.GetETag(),
+		}, nil
+	}
+
+	return &SyncDelta{
+		IsFull:  false,
+		Added:   added,
+		Updated: updated,
+		Deleted: deleted,
+		ETag:    c.GetETag(),
 	}, nil
 }
 

@@ -91,6 +91,16 @@ type syncDelta struct {
 
 type OnChangeCallback func(added []Flag, updated []Flag, deleted []string)
 
+type SyncStats struct {
+	LastSyncTime time.Time `json:"last_sync_time"`
+	ETag         string    `json:"etag"`
+	IsFullSync   bool      `json:"is_full_sync"`
+	ChangeCount  int       `json:"change_count"`
+	LastError    string    `json:"last_error,omitempty"`
+	LastErrorAt  time.Time `json:"last_error_at,omitempty"`
+	CachedFlags  int       `json:"cached_flags"`
+}
+
 type Client struct {
 	serverURL        string
 	apiKey           string
@@ -104,6 +114,8 @@ type Client struct {
 	mu               sync.RWMutex
 	logger           *log.Logger
 	onChange         OnChangeCallback
+
+	syncStats SyncStats
 }
 
 type ClientOption func(*Client)
@@ -157,6 +169,7 @@ func NewClient(serverURL, apiKey string, opts ...ClientOption) *Client {
 
 func (c *Client) Start(ctx context.Context) error {
 	if err := c.syncFull(ctx); err != nil {
+		c.recordSyncError(err)
 		c.logger.Printf("Initial sync failed: %v (will retry)", err)
 	}
 	go c.pollLoop(ctx)
@@ -179,6 +192,7 @@ func (c *Client) pollLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := c.syncIncremental(ctx); err != nil {
+				c.recordSyncError(err)
 				c.logger.Printf("Incremental sync failed: %v", err)
 			}
 		}
@@ -283,7 +297,11 @@ func (c *Client) applyDelta(delta *syncDelta, isFull bool) {
 		return
 	}
 
-	if delta.IsFull || isFull {
+	now := time.Now()
+	isFullSync := delta.IsFull || isFull
+	changeCount := 0
+
+	if isFullSync {
 		beforeKeys := make(map[string]struct{})
 		c.cache.Range(func(k, _ interface{}) bool {
 			if s, ok := k.(string); ok {
@@ -293,6 +311,11 @@ func (c *Client) applyDelta(delta *syncDelta, isFull bool) {
 		})
 
 		c.loadFlags(delta.Flags)
+
+		changeCount = len(delta.Flags) + len(beforeKeys)
+		if len(delta.Flags) < len(beforeKeys) {
+			changeCount = len(beforeKeys)
+		}
 
 		if c.onChange != nil {
 			var added, updated []Flag
@@ -317,6 +340,7 @@ func (c *Client) applyDelta(delta *syncDelta, isFull bool) {
 		}
 	} else {
 		added, updated, deleted := c.mergeDelta(delta)
+		changeCount = len(added) + len(updated) + len(deleted)
 		c.logger.Printf("Merge delta: +%d ~%d -%d",
 			len(added), len(updated), len(deleted))
 		c.triggerOnChange(added, updated, deleted)
@@ -327,7 +351,32 @@ func (c *Client) applyDelta(delta *syncDelta, isFull bool) {
 		c.etag = delta.ETag
 		c.mu.Unlock()
 	}
-	c.lastSyncTime = time.Now()
+	c.lastSyncTime = now
+
+	cachedCount := 0
+	c.cache.Range(func(_, _ interface{}) bool {
+		cachedCount++
+		return true
+	})
+
+	c.mu.Lock()
+	c.syncStats = SyncStats{
+		LastSyncTime: now,
+		ETag:         c.etag,
+		IsFullSync:   isFullSync,
+		ChangeCount:  changeCount,
+		LastError:    c.syncStats.LastError,
+		LastErrorAt:  c.syncStats.LastErrorAt,
+		CachedFlags:  cachedCount,
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) recordSyncError(err error) {
+	c.mu.Lock()
+	c.syncStats.LastError = err.Error()
+	c.syncStats.LastErrorAt = time.Now()
+	c.mu.Unlock()
 }
 
 func (c *Client) syncFull(ctx context.Context) error {
@@ -338,13 +387,22 @@ func (c *Client) syncFull(ctx context.Context) error {
 
 	delta, status, err := c.doSyncRequest(ctx, false, since)
 	if err != nil {
+		c.recordSyncError(err)
 		return err
 	}
 	if status == http.StatusNotModified {
+		c.lastSyncTime = time.Now()
 		return nil
 	}
 
-	if !delta.IsFull && !c.useTimestampMode {
+	if c.useTimestampMode && !delta.IsFull {
+		c.applyDelta(delta, false)
+		c.logger.Printf("Full sync (timestamp mode, got incremental): +%d ~%d -%d, etag=%s",
+			len(delta.Added), len(delta.Updated), len(delta.Deleted), delta.ETag)
+		return nil
+	}
+
+	if !delta.IsFull {
 		delta.IsFull = true
 	}
 
@@ -363,12 +421,14 @@ func (c *Client) syncIncremental(ctx context.Context) error {
 	useETag := !c.useTimestampMode
 	delta, status, err := c.doSyncRequest(ctx, useETag, since)
 	if err != nil {
+		c.recordSyncError(err)
 		return err
 	}
 	if status == http.StatusNotModified {
+		c.lastSyncTime = time.Now()
 		return nil
 	}
-	c.applyDelta(delta, false)
+	c.applyDelta(delta, delta.IsFull)
 	return nil
 }
 
@@ -703,6 +763,14 @@ func (c *Client) GetETag() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.etag
+}
+
+func (c *Client) GetSyncStats() SyncStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	stats := c.syncStats
+	stats.ETag = c.etag
+	return stats
 }
 
 func (c *Client) ForceRefresh(ctx context.Context) error {

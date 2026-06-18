@@ -97,16 +97,17 @@ type FlagVersion struct {
 }
 
 type AuditLog struct {
-	ID         string    `gorm:"primaryKey;type:uuid" json:"id"`
-	FlagID     string    `gorm:"index;type:uuid" json:"flag_id,omitempty"`
-	FlagKey    string    `gorm:"index;size:255" json:"flag_key,omitempty"`
-	Action     string    `gorm:"not null;size:64" json:"action"`
-	Operator   string    `gorm:"index;not null;size:255" json:"operator"`
-	Before     string    `gorm:"type:json" json:"before,omitempty"`
-	After      string    `gorm:"type:json" json:"after,omitempty"`
-	IPAddress  string    `gorm:"size:64" json:"ip_address,omitempty"`
-	UserAgent  string    `gorm:"size:512" json:"user_agent,omitempty"`
-	CreatedAt  time.Time `gorm:"index" json:"created_at"`
+	ID           string    `gorm:"primaryKey;type:uuid" json:"id"`
+	FlagID       string    `gorm:"index;type:uuid" json:"flag_id,omitempty"`
+	FlagKey      string    `gorm:"index;size:255" json:"flag_key,omitempty"`
+	Action       string    `gorm:"not null;size:64" json:"action"`
+	ActionDetail string    `gorm:"type:json" json:"action_detail,omitempty"`
+	Operator     string    `gorm:"index;not null;size:255" json:"operator"`
+	Before       string    `gorm:"type:json" json:"before,omitempty"`
+	After        string    `gorm:"type:json" json:"after,omitempty"`
+	IPAddress    string    `gorm:"size:64" json:"ip_address,omitempty"`
+	UserAgent    string    `gorm:"size:512" json:"user_agent,omitempty"`
+	CreatedAt    time.Time `gorm:"index" json:"created_at"`
 }
 
 type EvaluationDetail struct {
