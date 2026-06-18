@@ -344,80 +344,6 @@ func (c *CacheLayer) ApplyFlagChanges(upserted []domain.Flag, deletedKeys []stri
 	return newChangeID, total
 }
 
-func (c *CacheLayer) ComputeDelta(clientETag string) (*SyncDelta, error) {
-	baseID, _, ok := parseETag(clientETag)
-
-	allFlags, err := c.GetAllFlags()
-	if err != nil {
-		return nil, err
-	}
-
-	if !ok {
-		return &SyncDelta{
-			IsFull: true,
-			Flags:  allFlags,
-			ETag:   c.GetETag(),
-		}, nil
-	}
-
-	c.changeMu.RLock()
-	hist := c.changeHistory
-	c.changeMu.RUnlock()
-
-	if len(hist) > 0 && baseID >= hist[0].ID-1 {
-		added := make([]domain.Flag, 0)
-		updated := make([]domain.Flag, 0)
-		deleted := make([]string, 0)
-		seen := make(map[string]struct{})
-
-		for i := len(hist) - 1; i >= 0; i-- {
-			e := hist[i]
-			if e.ID <= baseID {
-				continue
-			}
-			if _, dup := seen[e.FlagKey]; dup {
-				continue
-			}
-			seen[e.FlagKey] = struct{}{}
-			switch e.Type {
-			case ChangeAdd:
-				if e.FlagData != nil {
-					added = append(added, *e.FlagData)
-				}
-			case ChangeUpdate:
-				if e.FlagData != nil {
-					updated = append(updated, *e.FlagData)
-				}
-			case ChangeDelete:
-				deleted = append(deleted, e.FlagKey)
-			}
-		}
-
-		if len(added)+len(updated)+len(deleted) == 0 {
-			return &SyncDelta{
-				IsFull:   false,
-				BaseETag: clientETag,
-				ETag:     c.GetETag(),
-			}, nil
-		}
-
-		return &SyncDelta{
-			IsFull:   false,
-			BaseETag: clientETag,
-			Added:    added,
-			Updated:  updated,
-			Deleted:  deleted,
-			ETag:     c.GetETag(),
-		}, nil
-	}
-
-	return &SyncDelta{
-		IsFull: true,
-		Flags:  allFlags,
-		ETag:   c.GetETag(),
-	}, nil
-}
-
 func (c *CacheLayer) GetAllFlags() ([]domain.Flag, error) {
 	if c.isRedisAvailable() {
 		ctx := context.Background()
@@ -551,6 +477,209 @@ func (c *CacheLayer) GetETag() string {
 }
 
 func (c *CacheLayer) InvalidateFlag(key string) {
+}
+
+type FlagStatus struct {
+	Key           string    `json:"key"`
+	FlagID        string    `json:"flag_id,omitempty"`
+	Exists        bool      `json:"exists"`
+	Version       int       `json:"version,omitempty"`
+	Enabled       bool      `json:"enabled,omitempty"`
+	LastChangeID  uint64    `json:"last_change_id"`
+	LastChangeAt  time.Time `json:"last_change_at"`
+	LastChangeType ChangeType `json:"last_change_type,omitempty"`
+	TotalChanges24h int64   `json:"total_changes_24h"`
+	InCache       bool      `json:"in_cache"`
+	GlobalETag    string    `json:"global_etag"`
+	GlobalTotal   int       `json:"global_total_flags"`
+}
+
+func (c *CacheLayer) GetFlagStatus(key string) (*FlagStatus, error) {
+	status := &FlagStatus{
+		Key:        key,
+		GlobalETag: c.GetETag(),
+	}
+
+	var total int
+	if c.isRedisAvailable() {
+		ctx := context.Background()
+		data, err := c.redisClient.Get(ctx, FlagCacheKey).Bytes()
+		if err == nil && len(data) > 0 {
+			var flags []domain.Flag
+			if json.Unmarshal(data, &flags) == nil {
+				total = len(flags)
+			}
+		}
+	} else {
+		c.mu.RLock()
+		_, flags := c.collectFromMemory()
+		total = len(flags)
+		c.mu.RUnlock()
+	}
+	status.GlobalTotal = total
+
+	flag, err := c.GetFlagByKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if flag != nil {
+		status.Exists = true
+		status.FlagID = flag.ID
+		status.Version = flag.Version
+		status.Enabled = flag.Enabled
+		status.InCache = true
+		status.LastChangeAt = flag.UpdatedAt
+	}
+
+	c.changeMu.RLock()
+	hist := c.changeHistory
+	c.changeMu.RUnlock()
+
+	var lastChangeID uint64
+	var lastChangeType ChangeType
+	var lastChangeAt time.Time
+	var count24h int64
+	since := time.Now().Add(-24 * time.Hour)
+
+	for i := len(hist) - 1; i >= 0; i-- {
+		e := hist[i]
+		if e.FlagKey == key {
+			if lastChangeID == 0 {
+				lastChangeID = e.ID
+				lastChangeType = e.Type
+				lastChangeAt = e.Time
+			}
+			if e.Time.After(since) {
+				count24h++
+			} else {
+				break
+			}
+		}
+	}
+
+	if lastChangeID > 0 {
+		status.LastChangeID = lastChangeID
+		status.LastChangeType = lastChangeType
+		if lastChangeAt.After(status.LastChangeAt) || status.LastChangeAt.IsZero() {
+			status.LastChangeAt = lastChangeAt
+		}
+	}
+	status.TotalChanges24h = count24h
+
+	if !status.Exists && lastChangeID > 0 {
+		status.InCache = false
+	}
+
+	return status, nil
+}
+
+func (c *CacheLayer) findChangeIDByTime(t time.Time) uint64 {
+	c.changeMu.RLock()
+	defer c.changeMu.RUnlock()
+
+	if len(c.changeHistory) == 0 {
+		return 0
+	}
+	if t.After(c.changeHistory[len(c.changeHistory)-1].Time) {
+		return c.changeHistory[len(c.changeHistory)-1].ID
+	}
+	if t.Before(c.changeHistory[0].Time) {
+		return 0
+	}
+
+	for _, e := range c.changeHistory {
+		if !e.Time.Before(t) {
+			return e.ID - 1
+		}
+	}
+	return c.changeHistory[len(c.changeHistory)-1].ID
+}
+
+func (c *CacheLayer) ComputeDelta(clientETag string, since time.Time) (*SyncDelta, error) {
+	baseID := uint64(0)
+	hasBase := false
+
+	if clientETag != "" {
+		if id, _, ok := parseETag(clientETag); ok {
+			baseID = id
+			hasBase = true
+		}
+	}
+
+	if !hasBase && !since.IsZero() {
+		baseID = c.findChangeIDByTime(since)
+		hasBase = baseID > 0
+	}
+
+	allFlags, err := c.GetAllFlags()
+	if err != nil {
+		return nil, err
+	}
+
+	if !hasBase {
+		return &SyncDelta{
+			IsFull: true,
+			Flags:  allFlags,
+			ETag:   c.GetETag(),
+		}, nil
+	}
+
+	c.changeMu.RLock()
+	hist := c.changeHistory
+	c.changeMu.RUnlock()
+
+	if len(hist) > 0 && baseID >= hist[0].ID-1 {
+		added := make([]domain.Flag, 0)
+		updated := make([]domain.Flag, 0)
+		deleted := make([]string, 0)
+		seen := make(map[string]struct{})
+
+		for i := len(hist) - 1; i >= 0; i-- {
+			e := hist[i]
+			if e.ID <= baseID {
+				continue
+			}
+			if _, dup := seen[e.FlagKey]; dup {
+				continue
+			}
+			seen[e.FlagKey] = struct{}{}
+			switch e.Type {
+			case ChangeAdd:
+				if e.FlagData != nil {
+					added = append(added, *e.FlagData)
+				}
+			case ChangeUpdate:
+				if e.FlagData != nil {
+					updated = append(updated, *e.FlagData)
+				}
+			case ChangeDelete:
+				deleted = append(deleted, e.FlagKey)
+			}
+		}
+
+		deltaETag := c.GetETag()
+
+		if len(added)+len(updated)+len(deleted) == 0 {
+			return &SyncDelta{
+				IsFull: false,
+				ETag:   deltaETag,
+			}, nil
+		}
+
+		return &SyncDelta{
+			IsFull:  false,
+			Added:   added,
+			Updated: updated,
+			Deleted: deleted,
+			ETag:    deltaETag,
+		}, nil
+	}
+
+	return &SyncDelta{
+		IsFull: true,
+		Flags:  allFlags,
+		ETag:   c.GetETag(),
+	}, nil
 }
 
 func (c *CacheLayer) CleanupExpiredAuditLogs(db *gorm.DB, retentionDays int) (int64, error) {

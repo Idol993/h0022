@@ -305,6 +305,7 @@ func setupRoutes(r *gin.Engine, h *api.Handler, cfg *Config) {
 		adminGroup.DELETE("/flags/:id", h.DeleteFlag)
 		adminGroup.POST("/flags/:id/rollback", h.RollbackFlag)
 		adminGroup.GET("/flags/:id/versions", h.ListFlagVersions)
+		adminGroup.GET("/flags/key/:key/status", h.GetFlagStatus)
 
 		adminGroup.GET("/audit", h.ListAuditLogs)
 	}

@@ -530,6 +530,9 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 		return
 	}
 
+	fromVersion := flag.Version
+	targetVersion := req.Version
+
 	beforeSnapshot, _ := json.Marshal(flag)
 
 	var restored domain.Flag
@@ -546,6 +549,7 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 	flag.RolloutRules = restored.RolloutRules
 	flag.ScheduledAt = restored.ScheduledAt
 	flag.Version += 1
+	newVersion := flag.Version
 	flag.UpdatedBy = h.GetOperator(c)
 	flag.UpdatedAt = time.Now()
 
@@ -563,7 +567,9 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 
 	var before map[string]interface{}
 	json.Unmarshal(beforeSnapshot, &before)
-	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, fmt.Sprintf("rollback_to_v%d", req.Version), before, flag); err != nil {
+
+	rollbackAction := fmt.Sprintf("rollback:v%d->v%d=v%d", fromVersion, targetVersion, newVersion)
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, rollbackAction, before, flag); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
 		return
@@ -575,7 +581,13 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 	}
 
 	h.cache.ApplyFlagChanges([]domain.Flag{flag}, nil, fmt.Sprintf("rollback_v%d", req.Version))
-	c.JSON(http.StatusOK, flag)
+
+	c.JSON(http.StatusOK, gin.H{
+		"flag":             flag,
+		"rollback_from_v":  fromVersion,
+		"rollback_to_v":    targetVersion,
+		"rollback_new_v":   newVersion,
+	})
 }
 
 func (h *Handler) ListFlagVersions(c *gin.Context) {
@@ -613,7 +625,7 @@ func (h *Handler) ListAuditLogs(c *gin.Context) {
 		query = query.Where("operator = ?", operator)
 	}
 	if action != "" {
-		query = query.Where("action = ?", action)
+		query = query.Where("action ILIKE ?", action+"%")
 	}
 	if startTime != "" {
 		if t, err := time.Parse(time.RFC3339, startTime); err == nil {
@@ -651,13 +663,20 @@ func (h *Handler) SyncFlags(c *gin.Context) {
 		clientETag = strings.TrimSpace(c.Query("etag"))
 	}
 
+	var since time.Time
+	if sinceStr := strings.TrimSpace(c.Query("since")); sinceStr != "" {
+		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
+			since = t
+		}
+	}
+
 	serverETag := h.cache.GetETag()
 	if clientETag != "" && clientETag == serverETag {
 		c.Status(http.StatusNotModified)
 		return
 	}
 
-	delta, err := h.cache.ComputeDelta(clientETag)
+	delta, err := h.cache.ComputeDelta(clientETag, since)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -666,6 +685,21 @@ func (h *Handler) SyncFlags(c *gin.Context) {
 	c.Header("ETag", delta.ETag)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, delta)
+}
+
+func (h *Handler) GetFlagStatus(c *gin.Context) {
+	key := c.Param("key")
+	if key == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "flag key is required"})
+		return
+	}
+
+	status, err := h.cache.GetFlagStatus(key)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, status)
 }
 
 func (h *Handler) Health(c *gin.Context) {

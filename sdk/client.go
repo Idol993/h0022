@@ -89,16 +89,21 @@ type syncDelta struct {
 	ETag     string   `json:"etag"`
 }
 
+type OnChangeCallback func(added []Flag, updated []Flag, deleted []string)
+
 type Client struct {
-	serverURL   string
-	apiKey      string
-	pollInterval time.Duration
-	httpClient  *http.Client
-	cache       sync.Map
-	etag        string
-	stopCh      chan struct{}
-	mu          sync.RWMutex
-	logger      *log.Logger
+	serverURL        string
+	apiKey           string
+	pollInterval     time.Duration
+	httpClient       *http.Client
+	cache            sync.Map
+	etag             string
+	useTimestampMode bool
+	lastSyncTime     time.Time
+	stopCh           chan struct{}
+	mu               sync.RWMutex
+	logger           *log.Logger
+	onChange         OnChangeCallback
 }
 
 type ClientOption func(*Client)
@@ -118,6 +123,18 @@ func WithLogger(l *log.Logger) ClientOption {
 func WithPollInterval(d time.Duration) ClientOption {
 	return func(c *Client) {
 		c.pollInterval = d
+	}
+}
+
+func WithOnChange(cb OnChangeCallback) ClientOption {
+	return func(c *Client) {
+		c.onChange = cb
+	}
+}
+
+func WithTimestampMode(enabled bool) ClientOption {
+	return func(c *Client) {
+		c.useTimestampMode = enabled
 	}
 }
 
@@ -168,7 +185,7 @@ func (c *Client) pollLoop(ctx context.Context) {
 	}
 }
 
-func (c *Client) doSyncRequest(ctx context.Context, withETag bool) (*syncDelta, int, error) {
+func (c *Client) doSyncRequest(ctx context.Context, useETag bool, since time.Time) (*syncDelta, int, error) {
 	url := fmt.Sprintf("%s/api/flags/sync", c.serverURL)
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -177,13 +194,19 @@ func (c *Client) doSyncRequest(ctx context.Context, withETag bool) (*syncDelta, 
 	req.Header.Set("X-API-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")
 
-	if withETag {
+	if useETag {
 		c.mu.RLock()
 		currentETag := c.etag
 		c.mu.RUnlock()
 		if currentETag != "" {
 			req.Header.Set("If-None-Match", currentETag)
 		}
+	}
+
+	if !since.IsZero() {
+		q := req.URL.Query()
+		q.Set("since", since.Format(time.RFC3339))
+		req.URL.RawQuery = q.Encode()
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -228,61 +251,117 @@ func (c *Client) loadFlags(flags []Flag) {
 	}
 }
 
-func (c *Client) mergeDelta(delta *syncDelta) (added, updated, deleted int) {
+func (c *Client) mergeDelta(delta *syncDelta) (added []Flag, updated []Flag, deleted []string) {
 	for _, f := range delta.Added {
 		c.cache.Store(f.Key, f)
-		added++
+		added = append(added, f)
 	}
 	for _, f := range delta.Updated {
 		c.cache.Store(f.Key, f)
-		updated++
+		updated = append(updated, f)
 	}
 	for _, k := range delta.Deleted {
 		c.cache.Delete(k)
-		deleted++
+		deleted = append(deleted, k)
 	}
 	return
+}
+
+func (c *Client) triggerOnChange(added, updated []Flag, deleted []string) {
+	if c.onChange != nil && (len(added)+len(updated)+len(deleted) > 0) {
+		defer func() {
+			if r := recover(); r != nil {
+				c.logger.Printf("OnChange callback panicked: %v", r)
+			}
+		}()
+		c.onChange(added, updated, deleted)
+	}
 }
 
 func (c *Client) applyDelta(delta *syncDelta, isFull bool) {
 	if delta == nil {
 		return
 	}
+
 	if delta.IsFull || isFull {
-		if len(delta.Flags) > 0 {
-			c.loadFlags(delta.Flags)
+		beforeKeys := make(map[string]struct{})
+		c.cache.Range(func(k, _ interface{}) bool {
+			if s, ok := k.(string); ok {
+				beforeKeys[s] = struct{}{}
+			}
+			return true
+		})
+
+		c.loadFlags(delta.Flags)
+
+		if c.onChange != nil {
+			var added, updated []Flag
+			var deleted []string
+
+			afterKeySet := make(map[string]struct{})
+			for _, f := range delta.Flags {
+				afterKeySet[f.Key] = struct{}{}
+				if _, wasThere := beforeKeys[f.Key]; wasThere {
+					updated = append(updated, f)
+				} else {
+					added = append(added, f)
+				}
+			}
+			for k := range beforeKeys {
+				if _, stillThere := afterKeySet[k]; !stillThere {
+					deleted = append(deleted, k)
+				}
+			}
+
+			c.triggerOnChange(added, updated, deleted)
 		}
 	} else {
 		added, updated, deleted := c.mergeDelta(delta)
-		c.logger.Printf("Merge delta: +%d ~%d -%d (from base=%s)",
-			added, updated, deleted, delta.BaseETag)
+		c.logger.Printf("Merge delta: +%d ~%d -%d",
+			len(added), len(updated), len(deleted))
+		c.triggerOnChange(added, updated, deleted)
 	}
+
 	if delta.ETag != "" {
 		c.mu.Lock()
 		c.etag = delta.ETag
 		c.mu.Unlock()
 	}
+	c.lastSyncTime = time.Now()
 }
 
 func (c *Client) syncFull(ctx context.Context) error {
-	delta, status, err := c.doSyncRequest(ctx, false)
+	var since time.Time
+	if c.useTimestampMode && !c.lastSyncTime.IsZero() {
+		since = c.lastSyncTime
+	}
+
+	delta, status, err := c.doSyncRequest(ctx, false, since)
 	if err != nil {
 		return err
 	}
 	if status == http.StatusNotModified {
 		return nil
 	}
-	if len(delta.Flags) == 0 && !delta.IsFull {
+
+	if !delta.IsFull && !c.useTimestampMode {
 		delta.IsFull = true
 	}
+
 	c.applyDelta(delta, true)
-	c.logger.Printf("Full sync complete: %d flags loaded, etag=%s",
+	c.logger.Printf("Full sync complete: %d flags, etag=%s",
 		len(delta.Flags), delta.ETag)
 	return nil
 }
 
 func (c *Client) syncIncremental(ctx context.Context) error {
-	delta, status, err := c.doSyncRequest(ctx, true)
+	var since time.Time
+	if c.useTimestampMode && !c.lastSyncTime.IsZero() {
+		since = c.lastSyncTime
+	}
+
+	useETag := !c.useTimestampMode
+	delta, status, err := c.doSyncRequest(ctx, useETag, since)
 	if err != nil {
 		return err
 	}
