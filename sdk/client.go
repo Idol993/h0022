@@ -1,7 +1,6 @@
 package sdk
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/json"
@@ -80,9 +79,14 @@ type EvaluationResult struct {
 	Detail  *EvaluationDetail `json:"detail,omitempty"`
 }
 
-type syncResponse struct {
-	Flags []Flag `json:"flags"`
-	ETag  string `json:"etag"`
+type syncDelta struct {
+	IsFull   bool     `json:"is_full"`
+	BaseETag string   `json:"base_etag,omitempty"`
+	Flags    []Flag   `json:"flags,omitempty"`
+	Added    []Flag   `json:"added,omitempty"`
+	Updated  []Flag   `json:"updated,omitempty"`
+	Deleted  []string `json:"deleted,omitempty"`
+	ETag     string   `json:"etag"`
 }
 
 type Client struct {
@@ -164,84 +168,43 @@ func (c *Client) pollLoop(ctx context.Context) {
 	}
 }
 
-func (c *Client) syncFull(ctx context.Context) error {
+func (c *Client) doSyncRequest(ctx context.Context, withETag bool) (*syncDelta, int, error) {
 	url := fmt.Sprintf("%s/api/flags/sync", c.serverURL)
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	req.Header.Set("X-API-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotModified {
-		return nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("sync failed: status=%d body=%s", resp.StatusCode, string(body))
-	}
-
-	var syncResp syncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&syncResp); err != nil {
-		return fmt.Errorf("decode sync response: %w", err)
-	}
-
-	c.loadFlags(syncResp.Flags)
-	c.mu.Lock()
-	c.etag = syncResp.ETag
-	c.mu.Unlock()
-
-	c.logger.Printf("Full sync complete: %d flags loaded, etag=%s", len(syncResp.Flags), syncResp.ETag)
-	return nil
-}
-
-func (c *Client) syncIncremental(ctx context.Context) error {
-	url := fmt.Sprintf("%s/api/flags/sync", c.serverURL)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, bytes.NewBuffer(nil))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("Accept", "application/json")
-
-	c.mu.RLock()
-	currentETag := c.etag
-	c.mu.RUnlock()
-	if currentETag != "" {
-		req.Header.Set("If-None-Match", currentETag)
+	if withETag {
+		c.mu.RLock()
+		currentETag := c.etag
+		c.mu.RUnlock()
+		if currentETag != "" {
+			req.Header.Set("If-None-Match", currentETag)
+		}
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
-		return nil
+		return nil, http.StatusNotModified, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("sync failed: status=%d body=%s", resp.StatusCode, string(body))
+		return nil, resp.StatusCode, fmt.Errorf("sync failed: status=%d body=%s", resp.StatusCode, string(body))
 	}
 
-	var syncResp syncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&syncResp); err != nil {
-		return fmt.Errorf("decode sync response: %w", err)
+	var delta syncDelta
+	if err := json.NewDecoder(resp.Body).Decode(&delta); err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("decode sync delta: %w", err)
 	}
-
-	c.loadFlags(syncResp.Flags)
-	c.mu.Lock()
-	c.etag = syncResp.ETag
-	c.mu.Unlock()
-
-	return nil
+	return &delta, resp.StatusCode, nil
 }
 
 func (c *Client) loadFlags(flags []Flag) {
@@ -263,6 +226,71 @@ func (c *Client) loadFlags(flags []Flag) {
 			c.cache.Delete(k)
 		}
 	}
+}
+
+func (c *Client) mergeDelta(delta *syncDelta) (added, updated, deleted int) {
+	for _, f := range delta.Added {
+		c.cache.Store(f.Key, f)
+		added++
+	}
+	for _, f := range delta.Updated {
+		c.cache.Store(f.Key, f)
+		updated++
+	}
+	for _, k := range delta.Deleted {
+		c.cache.Delete(k)
+		deleted++
+	}
+	return
+}
+
+func (c *Client) applyDelta(delta *syncDelta, isFull bool) {
+	if delta == nil {
+		return
+	}
+	if delta.IsFull || isFull {
+		if len(delta.Flags) > 0 {
+			c.loadFlags(delta.Flags)
+		}
+	} else {
+		added, updated, deleted := c.mergeDelta(delta)
+		c.logger.Printf("Merge delta: +%d ~%d -%d (from base=%s)",
+			added, updated, deleted, delta.BaseETag)
+	}
+	if delta.ETag != "" {
+		c.mu.Lock()
+		c.etag = delta.ETag
+		c.mu.Unlock()
+	}
+}
+
+func (c *Client) syncFull(ctx context.Context) error {
+	delta, status, err := c.doSyncRequest(ctx, false)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotModified {
+		return nil
+	}
+	if len(delta.Flags) == 0 && !delta.IsFull {
+		delta.IsFull = true
+	}
+	c.applyDelta(delta, true)
+	c.logger.Printf("Full sync complete: %d flags loaded, etag=%s",
+		len(delta.Flags), delta.ETag)
+	return nil
+}
+
+func (c *Client) syncIncremental(ctx context.Context) error {
+	delta, status, err := c.doSyncRequest(ctx, true)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotModified {
+		return nil
+	}
+	c.applyDelta(delta, false)
+	return nil
 }
 
 func (f *Flag) parseRolloutRules() ([]RolloutRule, error) {

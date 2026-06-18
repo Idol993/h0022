@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -18,8 +21,37 @@ const (
 	FlagCacheKey      = "ff:flags:all"
 	FlagByKeyPrefix   = "ff:flag:key:"
 	CacheETagKey      = "ff:cache:etag"
+	ChangeHistoryKey  = "ff:cache:changes"
 	IncrementalThreshold = 1000
+	MaxChangeHistorySize = 5000
 )
+
+type ChangeType string
+
+const (
+	ChangeAdd    ChangeType = "add"
+	ChangeUpdate ChangeType = "update"
+	ChangeDelete ChangeType = "delete"
+)
+
+type ChangeEntry struct {
+	ID       uint64             `json:"id"`
+	Type     ChangeType         `json:"type"`
+	FlagKey  string             `json:"flag_key"`
+	FlagID   string             `json:"flag_id,omitempty"`
+	FlagData *domain.Flag       `json:"flag_data,omitempty"`
+	Time     time.Time          `json:"time"`
+}
+
+type SyncDelta struct {
+	IsFull    bool           `json:"is_full"`
+	BaseETag  string         `json:"base_etag,omitempty"`
+	Flags     []domain.Flag  `json:"flags,omitempty"`
+	Added     []domain.Flag  `json:"added,omitempty"`
+	Updated   []domain.Flag  `json:"updated,omitempty"`
+	Deleted   []string       `json:"deleted,omitempty"`
+	ETag      string         `json:"etag"`
+}
 
 type CacheLayer struct {
 	redisClient  *redis.Client
@@ -30,13 +62,18 @@ type CacheLayer struct {
 	mu           sync.RWMutex
 	lastRefresh  time.Time
 	lastUpdateAt time.Time
+
+	changeMu      sync.RWMutex
+	changeCounter uint64
+	changeHistory []ChangeEntry
 }
 
 func NewCacheLayer(redisClient *redis.Client, db *gorm.DB) *CacheLayer {
 	cl := &CacheLayer{
-		redisClient: redisClient,
-		db:          db,
-		useMemOnly:  false,
+		redisClient:   redisClient,
+		db:            db,
+		useMemOnly:    false,
+		changeHistory: make([]ChangeEntry, 0, 256),
 	}
 	if redisClient == nil {
 		cl.useMemOnly = true
@@ -58,56 +95,108 @@ func (c *CacheLayer) isRedisAvailable() bool {
 	return true
 }
 
-func (c *CacheLayer) RefreshAll() error {
-	start := time.Now()
+func makeETag(changeID uint64, total int) string {
+	return fmt.Sprintf("ff-%d-%d", changeID, total)
+}
 
-	var flags []domain.Flag
-	result := c.db.Find(&flags)
-	if result.Error != nil {
-		return fmt.Errorf("refresh flags from db failed: %w", result.Error)
+func parseETag(etag string) (uint64, int, bool) {
+	if !strings.HasPrefix(etag, "ff-") {
+		return 0, 0, false
 	}
-
-	flagsJSON, err := json.Marshal(flags)
+	parts := strings.Split(etag[3:], "-")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	id, err := strconv.ParseUint(parts[0], 10, 64)
 	if err != nil {
-		return fmt.Errorf("marshal flags failed: %w", err)
+		return 0, 0, false
+	}
+	total, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	return id, total, true
+}
+
+func (c *CacheLayer) loadIntoMemory(flags []domain.Flag) {
+	newMap := &sync.Map{}
+	for _, f := range flags {
+		newMap.Store(f.Key, f)
+	}
+	c.memCache = *newMap
+	c.memCacheTime = time.Now()
+}
+
+func (c *CacheLayer) collectFromMemory() (map[string]domain.Flag, []domain.Flag) {
+	flagByKey := make(map[string]domain.Flag)
+	flags := make([]domain.Flag, 0)
+	c.memCache.Range(func(key, value interface{}) bool {
+		if f, ok := value.(domain.Flag); ok {
+			flagByKey[f.Key] = f
+			flags = append(flags, f)
+		}
+		return true
+	})
+	return flagByKey, flags
+}
+
+func (c *CacheLayer) rebuildAllCacheFromDB() (int, uint64, error) {
+	var flags []domain.Flag
+	result := c.db.Unscoped().Find(&flags)
+	if result.Error != nil {
+		return 0, 0, fmt.Errorf("rebuild all from db failed: %w", result.Error)
 	}
 
-	etag := fmt.Sprintf("%d-%d", start.UnixNano(), len(flags))
+	active := make([]domain.Flag, 0, len(flags))
+	flagByKey := make(map[string]domain.Flag)
+	for _, f := range flags {
+		if f.DeletedAt.Valid {
+			continue
+		}
+		active = append(active, f)
+		flagByKey[f.Key] = f
+	}
+
+	flagsJSON, _ := json.Marshal(active)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.loadIntoMemory(active)
+	c.lastRefresh = time.Now()
+	for _, f := range active {
+		if f.UpdatedAt.After(c.lastUpdateAt) {
+			c.lastUpdateAt = f.UpdatedAt
+		}
+	}
+	c.mu.Unlock()
+
+	newChangeID := atomic.LoadUint64(&c.changeCounter)
 
 	if c.isRedisAvailable() {
 		ctx := context.Background()
 		pipe := c.redisClient.Pipeline()
 		pipe.Set(ctx, FlagCacheKey, flagsJSON, 0)
-		pipe.Set(ctx, CacheETagKey, etag, 0)
-		for _, f := range flags {
+		pipe.Set(ctx, CacheETagKey, makeETag(newChangeID, len(active)), 0)
+		for _, f := range active {
 			fj, _ := json.Marshal(f)
 			pipe.Set(ctx, FlagByKeyPrefix+f.Key, fj, 0)
 		}
 		if _, err := pipe.Exec(ctx); err != nil {
-			log.Printf("[Cache] Redis pipeline exec failed, falling back to memory: %v", err)
-			c.loadIntoMemory(flags)
-		}
-	} else {
-		c.loadIntoMemory(flags)
-	}
-
-	c.lastRefresh = time.Now()
-	if len(flags) > 0 {
-		c.lastUpdateAt = flags[0].UpdatedAt
-		for _, f := range flags {
-			if f.UpdatedAt.After(c.lastUpdateAt) {
-				c.lastUpdateAt = f.UpdatedAt
-			}
+			log.Printf("[Cache] Redis rebuild pipeline failed: %v", err)
 		}
 	}
 
+	return len(active), newChangeID, nil
+}
+
+func (c *CacheLayer) RefreshAll() error {
+	start := time.Now()
+	total, _, err := c.rebuildAllCacheFromDB()
+	if err != nil {
+		return err
+	}
 	elapsed := time.Since(start)
 	log.Printf("[Cache] Full refresh complete: %d flags loaded in %v, etag=%s",
-		len(flags), elapsed, etag)
-
+		total, elapsed, c.GetETag())
 	return nil
 }
 
@@ -125,92 +214,215 @@ func (c *CacheLayer) RefreshIncremental() error {
 		return nil
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.isRedisAvailable() {
-		ctx := context.Background()
-		pipe := c.redisClient.Pipeline()
-		for _, f := range flags {
-			fj, _ := json.Marshal(f)
-			pipe.Set(ctx, FlagByKeyPrefix+f.Key, fj, 0)
-		}
-
-		allData, err := c.redisClient.Get(ctx, FlagCacheKey).Bytes()
-		if err == nil {
-			var allFlags []domain.Flag
-			if json.Unmarshal(allData, &allFlags) == nil {
-				flagMap := make(map[string]domain.Flag)
-				for _, f := range allFlags {
-					flagMap[f.ID] = f
-				}
-				for _, f := range flags {
-					if f.DeletedAt.Valid {
-						delete(flagMap, f.ID)
-					} else {
-						flagMap[f.ID] = f
-					}
-				}
-				newAll := make([]domain.Flag, 0, len(flagMap))
-				for _, f := range flagMap {
-					newAll = append(newAll, f)
-				}
-				newJSON, _ := json.Marshal(newAll)
-				pipe.Set(ctx, FlagCacheKey, newJSON, 0)
-				etag := fmt.Sprintf("%d-%d", start.UnixNano(), len(newAll))
-				pipe.Set(ctx, CacheETagKey, etag, 0)
-			}
-		}
-		if _, err := pipe.Exec(ctx); err != nil {
-			log.Printf("[Cache] Redis incremental pipe failed: %v", err)
-		}
-	}
-
-	for _, f := range flags {
-		if f.DeletedAt.Valid {
-			c.memCache.Delete(f.Key)
-		} else {
-			c.memCache.Store(f.Key, f)
-		}
-	}
-
-	for _, f := range flags {
-		if f.UpdatedAt.After(c.lastUpdateAt) {
-			c.lastUpdateAt = f.UpdatedAt
-		}
-	}
+	c.ApplyFlagChanges(flags, nil, "incremental_refresh")
 
 	elapsed := time.Since(start)
 	log.Printf("[Cache] Incremental refresh complete: %d flags updated in %v",
 		len(flags), elapsed)
-
 	return nil
-}
-
-func (c *CacheLayer) loadIntoMemory(flags []domain.Flag) {
-	newMap := &sync.Map{}
-	for _, f := range flags {
-		newMap.Store(f.Key, f)
-	}
-	c.memCache = *newMap
-	c.memCacheTime = time.Now()
 }
 
 func (c *CacheLayer) RefreshByStrategy() error {
 	var count int64
 	c.db.Model(&domain.Flag{}).Count(&count)
-
 	if count > IncrementalThreshold {
 		return c.RefreshIncremental()
 	}
 	return c.RefreshAll()
 }
 
+func (c *CacheLayer) recordChange(t ChangeType, flag *domain.Flag, key, id string) uint64 {
+	newID := atomic.AddUint64(&c.changeCounter, 1)
+	entry := ChangeEntry{
+		ID:      newID,
+		Type:    t,
+		FlagKey: key,
+		FlagID:  id,
+		Time:    time.Now(),
+	}
+	if flag != nil {
+		f := *flag
+		entry.FlagData = &f
+	}
+
+	c.changeMu.Lock()
+	c.changeHistory = append(c.changeHistory, entry)
+	if len(c.changeHistory) > MaxChangeHistorySize {
+		trash := len(c.changeHistory) - MaxChangeHistorySize
+		c.changeHistory = c.changeHistory[trash:]
+	}
+	c.changeMu.Unlock()
+
+	if c.isRedisAvailable() {
+		ctx := context.Background()
+		b, _ := json.Marshal(entry)
+		c.redisClient.ZAdd(ctx, ChangeHistoryKey, &redis.Z{
+			Score:  float64(newID),
+			Member: b,
+		})
+		c.redisClient.ZRemRangeByRank(ctx, ChangeHistoryKey, 0, int64(-MaxChangeHistorySize-1))
+	}
+
+	return newID
+}
+
+type ApplyOpt struct {
+	Source    string
+	SkipAudit bool
+}
+
+func (c *CacheLayer) ApplyFlagChanges(upserted []domain.Flag, deletedKeys []string, source string) (uint64, int) {
+	c.mu.Lock()
+	flagByKey, _ := c.collectFromMemory()
+	total := len(flagByKey)
+
+	for _, f := range upserted {
+		if f.DeletedAt.Valid {
+			if _, exists := flagByKey[f.Key]; exists {
+				delete(flagByKey, f.Key)
+				total--
+			}
+			c.memCache.Delete(f.Key)
+			c.recordChange(ChangeDelete, nil, f.Key, f.ID)
+			if c.isRedisAvailable() {
+				ctx := context.Background()
+				c.redisClient.Del(ctx, FlagByKeyPrefix+f.Key)
+			}
+		} else {
+			if _, exists := flagByKey[f.Key]; !exists {
+				c.recordChange(ChangeAdd, &f, f.Key, f.ID)
+				total++
+			} else {
+				c.recordChange(ChangeUpdate, &f, f.Key, f.ID)
+			}
+			flagByKey[f.Key] = f
+			c.memCache.Store(f.Key, f)
+			if f.UpdatedAt.After(c.lastUpdateAt) {
+				c.lastUpdateAt = f.UpdatedAt
+			}
+			if c.isRedisAvailable() {
+				ctx := context.Background()
+				fj, _ := json.Marshal(f)
+				c.redisClient.Set(ctx, FlagByKeyPrefix+f.Key, fj, 0)
+			}
+		}
+	}
+
+	for _, k := range deletedKeys {
+		if f, exists := flagByKey[k]; exists {
+			delete(flagByKey, k)
+			total--
+			c.recordChange(ChangeDelete, nil, k, f.ID)
+		}
+		c.memCache.Delete(k)
+		if c.isRedisAvailable() {
+			ctx := context.Background()
+			c.redisClient.Del(ctx, FlagByKeyPrefix+k)
+		}
+	}
+
+	allFlags := make([]domain.Flag, 0, len(flagByKey))
+	for _, f := range flagByKey {
+		allFlags = append(allFlags, f)
+	}
+	allJSON, _ := json.Marshal(allFlags)
+	newChangeID := atomic.LoadUint64(&c.changeCounter)
+	etag := makeETag(newChangeID, total)
+
+	if c.isRedisAvailable() {
+		ctx := context.Background()
+		pipe := c.redisClient.Pipeline()
+		pipe.Set(ctx, FlagCacheKey, allJSON, 0)
+		pipe.Set(ctx, CacheETagKey, etag, 0)
+		pipe.Exec(ctx)
+	}
+	c.mu.Unlock()
+
+	c.lastRefresh = time.Now()
+	log.Printf("[Cache] Apply changes (%s): upserted=%d deleted=%d total=%d etag=%s",
+		source, len(upserted), len(deletedKeys), total, etag)
+	return newChangeID, total
+}
+
+func (c *CacheLayer) ComputeDelta(clientETag string) (*SyncDelta, error) {
+	baseID, _, ok := parseETag(clientETag)
+
+	allFlags, err := c.GetAllFlags()
+	if err != nil {
+		return nil, err
+	}
+
+	if !ok {
+		return &SyncDelta{
+			IsFull: true,
+			Flags:  allFlags,
+			ETag:   c.GetETag(),
+		}, nil
+	}
+
+	c.changeMu.RLock()
+	hist := c.changeHistory
+	c.changeMu.RUnlock()
+
+	if len(hist) > 0 && baseID >= hist[0].ID-1 {
+		added := make([]domain.Flag, 0)
+		updated := make([]domain.Flag, 0)
+		deleted := make([]string, 0)
+		seen := make(map[string]struct{})
+
+		for i := len(hist) - 1; i >= 0; i-- {
+			e := hist[i]
+			if e.ID <= baseID {
+				continue
+			}
+			if _, dup := seen[e.FlagKey]; dup {
+				continue
+			}
+			seen[e.FlagKey] = struct{}{}
+			switch e.Type {
+			case ChangeAdd:
+				if e.FlagData != nil {
+					added = append(added, *e.FlagData)
+				}
+			case ChangeUpdate:
+				if e.FlagData != nil {
+					updated = append(updated, *e.FlagData)
+				}
+			case ChangeDelete:
+				deleted = append(deleted, e.FlagKey)
+			}
+		}
+
+		if len(added)+len(updated)+len(deleted) == 0 {
+			return &SyncDelta{
+				IsFull:   false,
+				BaseETag: clientETag,
+				ETag:     c.GetETag(),
+			}, nil
+		}
+
+		return &SyncDelta{
+			IsFull:   false,
+			BaseETag: clientETag,
+			Added:    added,
+			Updated:  updated,
+			Deleted:  deleted,
+			ETag:     c.GetETag(),
+		}, nil
+	}
+
+	return &SyncDelta{
+		IsFull: true,
+		Flags:  allFlags,
+		ETag:   c.GetETag(),
+	}, nil
+}
+
 func (c *CacheLayer) GetAllFlags() ([]domain.Flag, error) {
 	if c.isRedisAvailable() {
 		ctx := context.Background()
 		data, err := c.redisClient.Get(ctx, FlagCacheKey).Bytes()
-		if err == nil {
+		if err == nil && len(data) > 0 {
 			var flags []domain.Flag
 			if json.Unmarshal(data, &flags) == nil {
 				return flags, nil
@@ -219,8 +431,6 @@ func (c *CacheLayer) GetAllFlags() ([]domain.Flag, error) {
 	}
 
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	var flags []domain.Flag
 	c.memCache.Range(func(key, value interface{}) bool {
 		if f, ok := value.(domain.Flag); ok {
@@ -228,14 +438,21 @@ func (c *CacheLayer) GetAllFlags() ([]domain.Flag, error) {
 		}
 		return true
 	})
+	c.mu.RUnlock()
 
 	if len(flags) == 0 {
-		log.Printf("[Cache] Memory cache empty, falling through to DB")
-		result := c.db.Find(&flags)
-		if result.Error != nil {
-			return nil, result.Error
+		log.Printf("[Cache] Cache empty, rebuilding from DB")
+		if _, _, err := c.rebuildAllCacheFromDB(); err != nil {
+			return nil, err
 		}
-		c.loadIntoMemory(flags)
+		c.mu.RLock()
+		c.memCache.Range(func(key, value interface{}) bool {
+			if f, ok := value.(domain.Flag); ok {
+				flags = append(flags, f)
+			}
+			return true
+		})
+		c.mu.RUnlock()
 	}
 
 	return flags, nil
@@ -252,13 +469,11 @@ func (c *CacheLayer) GetFlagByKey(key string) (*domain.Flag, error) {
 			}
 		}
 	}
-
 	if val, ok := c.memCache.Load(key); ok {
 		if f, ok := val.(domain.Flag); ok {
 			return &f, nil
 		}
 	}
-
 	var f domain.Flag
 	result := c.db.Where("key = ?", key).First(&f)
 	if result.Error != nil {
@@ -267,7 +482,6 @@ func (c *CacheLayer) GetFlagByKey(key string) (*domain.Flag, error) {
 		}
 		return nil, result.Error
 	}
-
 	c.memCache.Store(key, f)
 	return &f, nil
 }
@@ -284,12 +498,12 @@ func (c *CacheLayer) GetFlagsByKeys(keys []string) (map[string]*domain.Flag, err
 			cmds[k] = pipe.Get(ctx, FlagByKeyPrefix+k)
 		}
 		pipe.Exec(ctx)
-
 		for _, k := range keys {
 			if data, err := cmds[k].Bytes(); err == nil {
 				var f domain.Flag
 				if json.Unmarshal(data, &f) == nil {
-					result[k] = &f
+					fc := f
+					result[k] = &fc
 					continue
 				}
 			}
@@ -299,7 +513,8 @@ func (c *CacheLayer) GetFlagsByKeys(keys []string) (map[string]*domain.Flag, err
 		for _, k := range keys {
 			if val, ok := c.memCache.Load(k); ok {
 				if f, ok := val.(domain.Flag); ok {
-					result[k] = &f
+					fc := f
+					result[k] = &fc
 					continue
 				}
 			}
@@ -313,12 +528,11 @@ func (c *CacheLayer) GetFlagsByKeys(keys []string) (map[string]*domain.Flag, err
 			return nil, err
 		}
 		for _, f := range dbFlags {
-			ff := f
-			result[f.Key] = &ff
-			c.memCache.Store(f.Key, ff)
+			fc := f
+			result[f.Key] = &fc
+			c.memCache.Store(f.Key, fc)
 		}
 	}
-
 	return result, nil
 }
 
@@ -326,20 +540,17 @@ func (c *CacheLayer) GetETag() string {
 	if c.isRedisAvailable() {
 		ctx := context.Background()
 		etag, err := c.redisClient.Get(ctx, CacheETagKey).Result()
-		if err == nil {
+		if err == nil && etag != "" {
 			return etag
 		}
 	}
-	return fmt.Sprintf("mem-%d", c.lastRefresh.Unix())
+	c.mu.RLock()
+	_, total := c.collectFromMemory()
+	c.mu.RUnlock()
+	return makeETag(atomic.LoadUint64(&c.changeCounter), total)
 }
 
 func (c *CacheLayer) InvalidateFlag(key string) {
-	if c.isRedisAvailable() {
-		ctx := context.Background()
-		c.redisClient.Del(ctx, FlagByKeyPrefix+key)
-		c.redisClient.Del(ctx, FlagCacheKey)
-	}
-	c.memCache.Delete(key)
 }
 
 func (c *CacheLayer) CleanupExpiredAuditLogs(db *gorm.DB, retentionDays int) (int64, error) {

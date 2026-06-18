@@ -256,7 +256,7 @@ func startAuditCleanup(ctx context.Context, db *gorm.DB, cacheLayer *cache.Cache
 	log.Println("[Main] Audit cleanup goroutine stopped")
 }
 
-func startScheduledFlagCheck(ctx context.Context, db *gorm.DB, cacheLayer *cache.CacheLayer) {
+func startScheduledFlagCheck(ctx context.Context, h *api.Handler) {
 	log.Println("[Main] Starting scheduled flag activation checker")
 
 	ticker := time.NewTicker(1 * time.Minute)
@@ -269,21 +269,13 @@ func startScheduledFlagCheck(ctx context.Context, db *gorm.DB, cacheLayer *cache
 			return
 		case <-ticker.C:
 			now := time.Now()
-			var flags []domain.Flag
-			db.Where("enabled = ? AND scheduled_at IS NOT NULL AND scheduled_at <= ?", false, now).
-				Find(&flags)
-
-			for _, f := range flags {
-				oldEnabled := f.Enabled
-				f.Enabled = true
-				f.ScheduledAt = nil
-				f.UpdatedAt = now
-				if err := db.Save(&f).Error; err != nil {
-					log.Printf("[Main] Failed to activate scheduled flag %s: %v", f.Key, err)
-					continue
-				}
-				log.Printf("[Main] Scheduled flag activated: %s (was enabled=%v)", f.Key, oldEnabled)
-				cacheLayer.InvalidateFlag(f.Key)
+			list, err := h.ActivateScheduledFlags(now)
+			if err != nil {
+				log.Printf("[Main] Scheduled activate failed: %v", err)
+				continue
+			}
+			if len(list) > 0 {
+				log.Printf("[Main] Scheduled activate done: %d flags activated", len(list))
 			}
 		}
 	}
@@ -337,7 +329,7 @@ func main() {
 
 	go startCacheRefresh(ctx, cacheLayer, cfg.RefreshSec)
 	go startAuditCleanup(ctx, db, cacheLayer, cfg.AuditDays)
-	go startScheduledFlagCheck(ctx, db, cacheLayer)
+	go startScheduledFlagCheck(ctx, handler)
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()

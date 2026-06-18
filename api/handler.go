@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -96,7 +97,7 @@ func (h *Handler) marshalValue(v interface{}, t domain.FlagType) string {
 	return ""
 }
 
-func (h *Handler) createAuditLog(c *gin.Context, flagID, flagKey, action string, before, after interface{}) {
+func (h *Handler) createAuditLogTx(tx *gorm.DB, c *gin.Context, flagID, flagKey, action string, before, after interface{}) error {
 	beforeJSON, _ := json.Marshal(before)
 	afterJSON, _ := json.Marshal(after)
 
@@ -112,10 +113,10 @@ func (h *Handler) createAuditLog(c *gin.Context, flagID, flagKey, action string,
 		UserAgent: c.GetHeader("User-Agent"),
 		CreatedAt: time.Now(),
 	}
-	h.db.Create(log)
+	return tx.Create(log).Error
 }
 
-func (h *Handler) saveFlagVersion(flag *domain.Flag, operator string) error {
+func (h *Handler) saveFlagVersionTx(tx *gorm.DB, flag *domain.Flag, operator string) error {
 	snapshot, _ := json.Marshal(flag)
 	version := &domain.FlagVersion{
 		ID:           uuid.NewString(),
@@ -131,20 +132,23 @@ func (h *Handler) saveFlagVersion(flag *domain.Flag, operator string) error {
 		CreatedBy:    operator,
 	}
 
-	if err := h.db.Create(version).Error; err != nil {
+	if err := tx.Create(version).Error; err != nil {
 		return err
 	}
 
 	var count int64
-	h.db.Model(&domain.FlagVersion{}).Where("flag_id = ?", flag.ID).Count(&count)
+	if err := tx.Model(&domain.FlagVersion{}).Where("flag_id = ?", flag.ID).Count(&count).Error; err != nil {
+		return err
+	}
 	if count > 10 {
 		var oldVersions []domain.FlagVersion
-		h.db.Where("flag_id = ?", flag.ID).
+		if err := tx.Where("flag_id = ?", flag.ID).
 			Order("version ASC").
 			Limit(int(count - 10)).
-			Find(&oldVersions)
-		for _, v := range oldVersions {
-			h.db.Delete(&v)
+			Find(&oldVersions).Error; err == nil {
+			for _, v := range oldVersions {
+				tx.Delete(&v)
+			}
 		}
 	}
 	return nil
@@ -250,12 +254,6 @@ func (h *Handler) CreateFlag(c *gin.Context) {
 		return
 	}
 
-	var existing domain.Flag
-	if err := h.db.Where("key = ?", req.Key).First(&existing).Error; err == nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "flag key already exists"})
-		return
-	}
-
 	rulesJSON := ""
 	if len(req.RolloutRules) > 0 {
 		for i := range req.RolloutRules {
@@ -267,6 +265,7 @@ func (h *Handler) CreateFlag(c *gin.Context) {
 		rulesJSON = string(b)
 	}
 
+	now := time.Now()
 	flag := &domain.Flag{
 		ID:           uuid.NewString(),
 		Name:         req.Name,
@@ -280,36 +279,73 @@ func (h *Handler) CreateFlag(c *gin.Context) {
 		CreatedBy:    h.GetOperator(c),
 		UpdatedBy:    h.GetOperator(c),
 		Version:      1,
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 
 	tx := h.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	var existing domain.Flag
+	if err := tx.Where("key = ?", req.Key).First(&existing).Error; err == nil {
+		tx.Rollback()
+		c.JSON(http.StatusConflict, gin.H{"error": "flag key already exists"})
+		return
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
 	if err := tx.Create(flag).Error; err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	if err := h.saveFlagVersion(flag, h.GetOperator(c)); err != nil {
+	if err := h.saveFlagVersionTx(tx, flag, h.GetOperator(c)); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save version failed: " + err.Error()})
 		return
 	}
 
-	tx.Commit()
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "create", nil, flag); err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
+		return
+	}
 
-	h.createAuditLog(c, flag.ID, flag.Key, "create", nil, flag)
-	h.cache.InvalidateFlag(flag.Key)
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed: " + err.Error()})
+		return
+	}
 
+	h.cache.ApplyFlagChanges([]domain.Flag{*flag}, nil, "create_flag")
 	c.JSON(http.StatusCreated, flag)
 }
 
 func (h *Handler) UpdateFlag(c *gin.Context) {
 	id := c.Param("id")
+
+	tx := h.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
 	var flag domain.Flag
-	if err := h.db.First(&flag, "id = ?", id).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "flag not found"})
+	if err := tx.First(&flag, "id = ?", id).Error; err != nil {
+		tx.Rollback()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "flag not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -317,26 +353,33 @@ func (h *Handler) UpdateFlag(c *gin.Context) {
 
 	var req UpdateFlagRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		tx.Rollback()
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
 	changed := false
-	if req.Name != nil {
+	if req.Name != nil && flag.Name != *req.Name {
 		flag.Name = *req.Name
 		changed = true
 	}
-	if req.Enabled != nil {
+	if req.Enabled != nil && flag.Enabled != *req.Enabled {
 		flag.Enabled = *req.Enabled
 		changed = true
 	}
 	if req.Value != nil {
-		flag.Value = h.marshalValue(req.Value, flag.Type)
-		changed = true
+		newVal := h.marshalValue(req.Value, flag.Type)
+		if newVal != flag.Value {
+			flag.Value = newVal
+			changed = true
+		}
 	}
 	if req.DefaultValue != nil {
-		flag.DefaultValue = h.marshalValue(req.DefaultValue, flag.Type)
-		changed = true
+		newDef := h.marshalValue(req.DefaultValue, flag.Type)
+		if newDef != flag.DefaultValue {
+			flag.DefaultValue = newDef
+			changed = true
+		}
 	}
 	if req.RolloutRules != nil {
 		for i := range *req.RolloutRules {
@@ -345,15 +388,26 @@ func (h *Handler) UpdateFlag(c *gin.Context) {
 			}
 		}
 		b, _ := json.Marshal(*req.RolloutRules)
-		flag.RolloutRules = string(b)
-		changed = true
+		newRules := string(b)
+		if newRules != flag.RolloutRules {
+			flag.RolloutRules = newRules
+			changed = true
+		}
 	}
 	if req.ScheduledAt != nil {
-		flag.ScheduledAt = req.ScheduledAt
-		changed = true
+		var orig, target string
+		if flag.ScheduledAt != nil {
+			orig = flag.ScheduledAt.Format(time.RFC3339Nano)
+		}
+		target = (*req.ScheduledAt).Format(time.RFC3339Nano)
+		if orig != target {
+			flag.ScheduledAt = req.ScheduledAt
+			changed = true
+		}
 	}
 
 	if !changed {
+		tx.Rollback()
 		c.JSON(http.StatusOK, flag)
 		return
 	}
@@ -362,49 +416,78 @@ func (h *Handler) UpdateFlag(c *gin.Context) {
 	flag.UpdatedBy = h.GetOperator(c)
 	flag.UpdatedAt = time.Now()
 
-	tx := h.db.Begin()
 	if err := tx.Save(&flag).Error; err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	if err := h.saveFlagVersion(&flag, h.GetOperator(c)); err != nil {
+	if err := h.saveFlagVersionTx(tx, &flag, h.GetOperator(c)); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save version failed: " + err.Error()})
 		return
 	}
 
-	tx.Commit()
-
 	var before map[string]interface{}
 	json.Unmarshal(beforeSnapshot, &before)
-	h.createAuditLog(c, flag.ID, flag.Key, "update", before, flag)
-	h.cache.InvalidateFlag(flag.Key)
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "update", before, flag); err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
+		return
+	}
 
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed: " + err.Error()})
+		return
+	}
+
+	h.cache.ApplyFlagChanges([]domain.Flag{flag}, nil, "update_flag")
 	c.JSON(http.StatusOK, flag)
 }
 
 func (h *Handler) DeleteFlag(c *gin.Context) {
 	id := c.Param("id")
+
+	tx := h.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
 	var flag domain.Flag
-	if err := h.db.First(&flag, "id = ?", id).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "flag not found"})
+	if err := tx.First(&flag, "id = ?", id).Error; err != nil {
+		tx.Rollback()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "flag not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
 	beforeSnapshot, _ := json.Marshal(flag)
 
-	if err := h.db.Delete(&flag).Error; err != nil {
+	if err := tx.Delete(&flag).Error; err != nil {
+		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
 	var before map[string]interface{}
 	json.Unmarshal(beforeSnapshot, &before)
-	h.createAuditLog(c, flag.ID, flag.Key, "delete", before, nil)
-	h.cache.InvalidateFlag(flag.Key)
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, "delete", before, nil); err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
+		return
+	}
 
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed: " + err.Error()})
+		return
+	}
+
+	h.cache.ApplyFlagChanges(nil, []string{flag.Key}, "delete_flag")
 	c.JSON(http.StatusNoContent, nil)
 }
 
@@ -416,17 +499,34 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 		return
 	}
 
+	tx := h.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
 	var flag domain.Flag
-	if err := h.db.First(&flag, "id = ?", id).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "flag not found"})
+	if err := tx.First(&flag, "id = ?", id).Error; err != nil {
+		tx.Rollback()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "flag not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
 	var version domain.FlagVersion
-	err := h.db.Where("flag_id = ? AND version = ?", id, req.Version).
+	err := tx.Where("flag_id = ? AND version = ?", id, req.Version).
 		First(&version).Error
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "version not found"})
+		tx.Rollback()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "version not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -434,6 +534,7 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 
 	var restored domain.Flag
 	if err := json.Unmarshal([]byte(version.Snapshot), &restored); err != nil {
+		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "restore snapshot failed: " + err.Error()})
 		return
 	}
@@ -448,26 +549,32 @@ func (h *Handler) RollbackFlag(c *gin.Context) {
 	flag.UpdatedBy = h.GetOperator(c)
 	flag.UpdatedAt = time.Now()
 
-	tx := h.db.Begin()
 	if err := tx.Save(&flag).Error; err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	if err := h.saveFlagVersion(&flag, h.GetOperator(c)); err != nil {
+	if err := h.saveFlagVersionTx(tx, &flag, h.GetOperator(c)); err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "save version failed: " + err.Error()})
 		return
 	}
 
-	tx.Commit()
-
 	var before map[string]interface{}
 	json.Unmarshal(beforeSnapshot, &before)
-	h.createAuditLog(c, flag.ID, flag.Key, fmt.Sprintf("rollback_to_v%d", req.Version), before, flag)
-	h.cache.InvalidateFlag(flag.Key)
+	if err := h.createAuditLogTx(tx, c, flag.ID, flag.Key, fmt.Sprintf("rollback_to_v%d", req.Version), before, flag); err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "save audit log failed: " + err.Error()})
+		return
+	}
 
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed: " + err.Error()})
+		return
+	}
+
+	h.cache.ApplyFlagChanges([]domain.Flag{flag}, nil, fmt.Sprintf("rollback_v%d", req.Version))
 	c.JSON(http.StatusOK, flag)
 }
 
@@ -538,31 +645,27 @@ func (h *Handler) ListAuditLogs(c *gin.Context) {
 	})
 }
 
-type SyncResponse struct {
-	Flags []domain.Flag `json:"flags"`
-	ETag  string        `json:"etag"`
-}
-
 func (h *Handler) SyncFlags(c *gin.Context) {
 	clientETag := strings.TrimSpace(c.GetHeader("If-None-Match"))
-	serverETag := h.cache.GetETag()
+	if clientETag == "" {
+		clientETag = strings.TrimSpace(c.Query("etag"))
+	}
 
+	serverETag := h.cache.GetETag()
 	if clientETag != "" && clientETag == serverETag {
 		c.Status(http.StatusNotModified)
 		return
 	}
 
-	flags, err := h.cache.GetAllFlags()
+	delta, err := h.cache.ComputeDelta(clientETag)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	c.Header("ETag", serverETag)
-	c.JSON(http.StatusOK, SyncResponse{
-		Flags: flags,
-		ETag:  serverETag,
-	})
+	c.Header("ETag", delta.ETag)
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, delta)
 }
 
 func (h *Handler) Health(c *gin.Context) {
@@ -571,4 +674,75 @@ func (h *Handler) Health(c *gin.Context) {
 		"etag":   h.cache.GetETag(),
 		"time":   time.Now(),
 	})
+}
+
+func (h *Handler) ActivateScheduledFlags(now time.Time) ([]domain.Flag, error) {
+	var flags []domain.Flag
+	if err := h.db.Where("enabled = ? AND scheduled_at IS NOT NULL AND scheduled_at <= ?", false, now).
+		Find(&flags).Error; err != nil {
+		return nil, err
+	}
+
+	if len(flags) == 0 {
+		return nil, nil
+	}
+
+	activated := make([]domain.Flag, 0, len(flags))
+	for _, f := range flags {
+		tx := h.db.Begin()
+		oldEnabled := f.Enabled
+		f.Enabled = true
+		f.ScheduledAt = nil
+		f.UpdatedAt = now
+
+		beforeSnapshot, _ := json.Marshal(f)
+		f.Version += 1
+
+		if err := tx.Save(&f).Error; err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("activate flag %s: %w", f.Key, err)
+		}
+		if err := h.saveFlagVersionTx(tx, &f, "system_scheduler"); err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("save version for %s: %w", f.Key, err)
+		}
+
+		var before map[string]interface{}
+		json.Unmarshal(beforeSnapshot, &before)
+		if err := h.createAuditLogTxNoCtx(tx, f.ID, f.Key, "scheduled_activate", before, f, "system_scheduler"); err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("save audit for %s: %w", f.Key, err)
+		}
+
+		if err := tx.Commit().Error; err != nil {
+			return nil, fmt.Errorf("commit %s: %w", f.Key, err)
+		}
+
+		activated = append(activated, f)
+		log.Printf("[Main] Scheduled flag activated: %s (was enabled=%v)", f.Key, oldEnabled)
+	}
+
+	if len(activated) > 0 {
+		h.cache.ApplyFlagChanges(activated, nil, "scheduled_activate")
+	}
+
+	return activated, nil
+}
+
+func (h *Handler) createAuditLogTxNoCtx(tx *gorm.DB, flagID, flagKey, action string, before, after interface{}, operator string) error {
+	beforeJSON, _ := json.Marshal(before)
+	afterJSON, _ := json.Marshal(after)
+	log := &domain.AuditLog{
+		ID:        uuid.NewString(),
+		FlagID:    flagID,
+		FlagKey:   flagKey,
+		Action:    action,
+		Operator:  operator,
+		Before:    string(beforeJSON),
+		After:     string(afterJSON),
+		IPAddress: "system",
+		UserAgent: "scheduler",
+		CreatedAt: time.Now(),
+	}
+	return tx.Create(log).Error
 }
