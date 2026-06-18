@@ -562,7 +562,6 @@ func (c *CacheLayer) GetFlagStatus(key string) (*FlagStatus, error) {
 
 	var lastBatchETag string
 	var lastBatchTime time.Time
-	var lastBatchAdd, lastBatchUpdate, lastBatchDelete int
 	inBatch := false
 	batchAdd, batchUpdate, batchDelete := 0, 0, 0
 
@@ -788,27 +787,29 @@ func (c *CacheLayer) computeDeltaFromDB(since time.Time) (*SyncDelta, error) {
 	added := make([]domain.Flag, 0)
 	updated := make([]domain.Flag, 0)
 	deleted := make([]string, 0)
-
-	currentFlags, _ := c.GetAllFlags()
-	currentKeySet := make(map[string]struct{})
-	for _, f := range currentFlags {
-		currentKeySet[f.Key] = struct{}{}
-	}
+	seen := make(map[string]struct{})
 
 	for _, f := range modifiedFlags {
+		if _, dup := seen[f.Key]; dup {
+			continue
+		}
+		seen[f.Key] = struct{}{}
+
 		if f.DeletedAt.Valid {
 			deleted = append(deleted, f.Key)
-		} else if _, exists := currentKeySet[f.Key]; exists {
-			updated = append(updated, f)
-		} else {
+		} else if f.CreatedAt.After(since) {
 			added = append(added, f)
+		} else {
+			updated = append(updated, f)
 		}
 	}
+
+	deltaETag := c.GetETag()
 
 	if len(added)+len(updated)+len(deleted) == 0 {
 		return &SyncDelta{
 			IsFull: false,
-			ETag:   c.GetETag(),
+			ETag:   deltaETag,
 		}, nil
 	}
 
@@ -817,7 +818,7 @@ func (c *CacheLayer) computeDeltaFromDB(since time.Time) (*SyncDelta, error) {
 		Added:   added,
 		Updated: updated,
 		Deleted: deleted,
-		ETag:    c.GetETag(),
+		ETag:    deltaETag,
 	}, nil
 }
 
